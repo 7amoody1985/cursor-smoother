@@ -124,6 +124,21 @@ namespace CursorSmoother
         public volatile int Injected = 0;      // diagnostics / tests
         public volatile int PassedThrough = 0; // moves left to Windows (fractional movement there)
         public volatile int BlockedByOthers = 0; // moves another program's hook kept for itself
+
+        // Measured mouse report rate, for display only (hook thread, under `gate`). It doesn't change behaviour.
+        double lastMoveTime = -1;
+        double rateIntervalMs = 8.0;
+        public int MouseHz { get { return lastMoveTime < 0 ? 0 : (int)Math.Round(1000.0 / rateIntervalMs); } }
+
+        void MeasureRate(double now)
+        {
+            if (lastMoveTime >= 0)
+            {
+                double gap = now - lastMoveTime;
+                if (gap < 40) rateIntervalMs = rateIntervalMs * 0.9 + gap * 0.1; // ignore pauses between movements
+            }
+            lastMoveTime = now;
+        }
         public volatile int Fallbacks = 0;     // times injection didn't work and SetCursorPos was used
 
         public static readonly IntPtr PassMagic = new IntPtr(0x5C5C0FF);
@@ -302,6 +317,7 @@ namespace CursorSmoother
                             Native.POINT cur;
                             Native.GetCursorPos(out cur);
                             int dx = px - cur.X, dy = py - cur.Y;
+                            if (wParam.ToInt32() == Native.WM_MOUSEMOVE && (dx != 0 || dy != 0)) MeasureRate(Now);
                             if ((dx != 0 || dy != 0) && FractionalAt(cur))
                             {
                                 // Windows moves the cursor in fractions of a pixel here (acceleration, pointer speed

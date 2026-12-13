@@ -88,7 +88,7 @@ namespace CursorSmoother
                 : "Hotkey Ctrl+Alt+Shift+M is taken by another app - double-click the icon to toggle";
 
             fsTimer.Interval = 750;
-            fsTimer.Tick += (s, e) => CheckFullscreen();
+            fsTimer.Tick += (s, e) => { CheckFullscreen(); RefreshIfMouseChanged(); };
             fsTimer.Start();
 
             if (durationSec > 0)
@@ -143,7 +143,18 @@ namespace CursorSmoother
             if (!engine.Enabled) { tray.Icon = iconOff; state = "off"; }
             else if (engine.Paused) { tray.Icon = iconPaused; state = "paused (fullscreen app)"; }
             else { tray.Icon = iconOn; state = engine.LowLag ? "on - lower lag" : "on - smoothest"; }
-            tray.Text = "Cursor Smoother: " + state;
+            int hz = engine.MouseHz;
+            string mouse = hz <= 0 ? "" : hz >= 450 ? " (" + hz + " Hz mouse: not needed)" : " (" + hz + " Hz mouse)";
+            string text = "Cursor Smoother: " + state + mouse;
+            tray.Text = text.Length > 63 ? text.Substring(0, 63) : text; // Windows limit
+        }
+
+        int lastHzShown = -1;
+        void RefreshIfMouseChanged()
+        {
+            // Round so the tooltip doesn't refresh on every tiny change.
+            int bucket = (engine.MouseHz + 5) / 10;
+            if (bucket != lastHzShown) { lastHzShown = bucket; Refresh(); }
         }
 
         void LoadSettings()

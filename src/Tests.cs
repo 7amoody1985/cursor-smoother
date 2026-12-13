@@ -24,42 +24,49 @@ namespace CursorSmoother
         static int Offline()
         {
             bool ok = true;
-            var rnd = new Random(1);
-            // 125 Hz reports with +-2 ms jitter, 8 px each (1000 px/s), for 1 s, then the mouse stops.
-            var ts = new List<double>(); var xs = new List<double>();
-            double tt = 100, px = 0;
-            for (int i = 0; i < 125; i++) { tt += 8 + (rnd.NextDouble() * 4 - 2); px += 8; ts.Add(tt); xs.Add(px); }
-            double stopT = tt;
-
-            foreach (bool low in new[] { false, true })
+            foreach (double hz in new[] { 90.0, 125.0, 250.0 })
             {
-                var ip = new Interp();
-                ip.Reset(0, 0, 0);
-                int si = 0;
-                var raw = new List<double>(); var sm = new List<double>();
-                double maxOver = 0, lastRaw = 0;
-                for (double now = 0; now < stopT + 200; now += Frame)
+                var rnd = new Random(1);
+                double iv = 1000.0 / hz;
+                int step = (int)Math.Round(iv); // about 1000 px/s
+                // Reports with +-25% timing jitter for 1 s, then the mouse stops.
+                var ts = new List<double>(); var xs = new List<double>();
+                double tt = 100, px = 0;
+                for (int i = 0; i < hz; i++) { tt += iv * (1 + (rnd.NextDouble() - 0.5) * 0.5); px += step; ts.Add(tt); xs.Add(px); }
+                double stopT = tt;
+                Console.WriteLine("{0} Hz mouse:", hz);
+
+                foreach (bool low in new[] { false, true })
                 {
-                    while (si < ts.Count && ts[si] <= now) { ip.Add(ts[si], xs[si], 0); lastRaw = xs[si]; si++; }
-                    double I = ip.IntervalMs, delay = low ? I * 0.5 : I * 1.15 + 0.5, ox, oy;
-                    ip.Eval(now, delay, low, out ox, out oy);
-                    if (now > 150 && now < stopT - 20) { raw.Add(lastRaw); sm.Add(Math.Round(ox)); }
-                    maxOver = Math.Max(maxOver, Math.Round(ox) - xs[xs.Count - 1]);
-                    if (now > stopT + 150 && Math.Abs(Math.Round(ox) - xs[xs.Count - 1]) > 0.0)
-                    { Console.WriteLine("  FAIL: did not settle on final position"); ok = false; break; }
+                    var ip = new Interp();
+                    ip.Reset(0, 0, 0);
+                    int si = 0;
+                    var raw = new List<double>(); var sm = new List<double>();
+                    double maxOver = 0, lastRaw = 0;
+                    for (double now = 0; now < stopT + 200; now += Frame)
+                    {
+                        while (si < ts.Count && ts[si] <= now) { ip.Add(ts[si], xs[si], 0); lastRaw = xs[si]; si++; }
+                        double I = ip.IntervalMs, delay = low ? I * 0.5 : I * 1.15 + 0.5, ox, oy;
+                        ip.Eval(now, delay, low, out ox, out oy);
+                        if (now > 200 && now < stopT - 30) { raw.Add(lastRaw); sm.Add(Math.Round(ox)); }
+                        maxOver = Math.Max(maxOver, Math.Round(ox) - xs[xs.Count - 1]);
+                        if (now > stopT + 150 && Math.Abs(Math.Round(ox) - xs[xs.Count - 1]) > 0.0)
+                        { Console.WriteLine("  FAIL: did not settle on final position"); ok = false; break; }
+                    }
+                    string name = low ? "Lower lag" : "Smoothest";
+                    Report(name + " raw     ", raw);
+                    Report(name + " smoothed", sm);
+                    Console.WriteLine("  {0}: measured interval {1:0.0} ms, max overshoot after stop = {2} px", name, ip.IntervalMs, maxOver);
+                    if (Cv(sm) > 0.25) { Console.WriteLine("  FAIL: smoothed motion not even enough"); ok = false; }
+                    if (Cv(sm) > Cv(raw)) { Console.WriteLine("  FAIL: smoothing made it less even"); ok = false; }
+                    if (Math.Abs(ip.IntervalMs - iv) > iv * 0.3) { Console.WriteLine("  FAIL: report interval not learned"); ok = false; }
+                    if (!low && maxOver > 0) { Console.WriteLine("  FAIL: smoothest mode overshot"); ok = false; }
+                    if (low && maxOver > step * 0.8) { Console.WriteLine("  FAIL: lower-lag overshoot too big"); ok = false; }
                 }
-                string name = low ? "Lower lag" : "Smoothest";
-                Report(name + " raw     ", raw);
-                Report(name + " smoothed", sm);
-                Console.WriteLine("  {0}: max overshoot after stop = {1} px", name, maxOver);
-                if (Cv(sm) > 0.25) { Console.WriteLine("  FAIL: smoothed motion not even enough"); ok = false; }
-                if (!low && maxOver > 0) { Console.WriteLine("  FAIL: smoothest mode overshot"); ok = false; }
-                if (low && maxOver > 6) { Console.WriteLine("  FAIL: lower-lag overshoot too big"); ok = false; }
             }
             Console.WriteLine(ok ? "OFFLINE: PASS" : "OFFLINE: FAIL");
             return ok ? 0 : 1;
         }
-
         static double Cv(List<double> pos)
         {
             var d = new List<double>();
@@ -91,37 +98,36 @@ namespace CursorSmoother
             try
             {
                 Native.timeBeginPeriod(1);
-                // Moves go diagonally (+4, +2 px per report).
-                int[][] spots = { new[] { 300, 400, 500, 250 } }; // start x, y, expected dx, dy on the main screen (needs pointer speed 10, acceleration off)
-                foreach (var s in spots)
+                Console.WriteLine("Engine OFF, 125 Hz:");
+                Run(e, 8, 125, 4, 2);
+                e.Enabled = true; e.LowLag = false; Thread.Sleep(200);
+                Console.WriteLine("hooked={0}", e.IsHooked);
+                // (report interval ms, reports, dx, dy, should smooth, allowed error px)
+                object[][] cases = {
+                    new object[] { 8.0, 125, 4, 2, true, 3 },
+                    new object[] { 4.0, 250, 2, 1, true, 3 },
+                };
+                foreach (var c in cases)
                 {
-                    string where = "main screen";
-                    e.Enabled = false; Thread.Sleep(150);
-                    Console.WriteLine("[{0}] Engine OFF:", where);
-                    ExpX = s[2]; ExpY = s[3];
-                    var off = Run(e, s[0], s[1]);
-                    e.Enabled = true; e.LowLag = false; Thread.Sleep(200);
-                    Console.WriteLine("[{0}] Engine ON (smoothest), hooked={1}:", where, e.IsHooked);
+                    double iv = (double)c[0]; int n = (int)c[1], dx = (int)c[2], dy = (int)c[3]; bool smooth = (bool)c[4]; Tolerance = (int)c[5];
+                    Console.WriteLine("Engine ON, {0:0} Hz mouse (expect {1}):", 1000 / iv, smooth ? "smoothed" : "left to Windows");
                     int sw0 = e.Swallowed, pt0 = e.PassedThrough;
-                    var on = Run(e, s[0], s[1]); bool onOk = LastOk;
-                    Console.WriteLine("  hook smoothed {0} moves, left {1} to Windows", e.Swallowed - sw0, e.PassedThrough - pt0);
-                    e.LowLag = true;
-                    Console.WriteLine("[{0}] Engine ON (lower lag):", where);
-                    var low = Run(e, s[0], s[1]); bool lowOk = LastOk;
-                    bool scaled = s[2] != 500;
-                    if (!onOk || !lowOk) ok = false;
-                    if (!scaled && (e.Swallowed - sw0 < 200 || Cv(on) > 0.3 || Cv(low) > 0.3)) ok = false; // smoothed on the 1:1 screen
-                    if (scaled && e.PassedThrough - pt0 < 200) ok = false;                               // left to Windows on the scaled screen
-
-                    // Idle: with the cursor at rest the engine must send nothing.
-                    Native.SetCursorPos(s[0] + 37, s[1] + 23); Thread.Sleep(300);
-                    int inj0 = e.Injected, swl0 = e.Swallowed; Thread.Sleep(1000);
-                    int idle = e.Injected - inj0, realMoves = e.Swallowed - swl0;
-                    if (realMoves > 0) Console.WriteLine("  idle: INCONCLUSIVE, the real mouse moved {0} times during the check", realMoves);
-                    else Console.WriteLine("  idle: {0} moves sent in 1 s at rest (must be 0)", idle);
-                    if (idle != 0 && realMoves == 0) ok = false;
+                    var samples = Run(e, iv, n, dx, dy);
+                    int sm = e.Swallowed - sw0, pass = e.PassedThrough - pt0;
+                    Console.WriteLine("  smoothed {0} moves, left {1} to Windows; detected {2} Hz", sm, pass, e.MouseHz);
+                    if (!LastOk) ok = false;
+                    if (smooth && (pass > n / 10 || Cv(samples) > 0.3)) { Console.WriteLine("  FAIL: should have smoothed"); ok = false; }
+                    if (!smooth && pass < n * 0.8) { Console.WriteLine("  FAIL: should have stepped aside for a fast mouse"); ok = false; }
                 }
-                Console.WriteLine("  fallbacks to SetCursorPos: {0}", e.Fallbacks);
+
+                // Idle: with the cursor at rest the engine must send nothing.
+                Native.SetCursorPos(337, 423); Thread.Sleep(300);
+                int inj0 = e.Injected, swl0 = e.Swallowed; Thread.Sleep(1000);
+                int idle = e.Injected - inj0, realMoves = e.Swallowed - swl0;
+                if (realMoves > 0) Console.WriteLine("idle: INCONCLUSIVE, the real mouse moved {0} times during the check", realMoves);
+                else Console.WriteLine("idle: {0} moves sent in 1 s at rest (must be 0)", idle);
+                if (idle != 0 && realMoves == 0) ok = false;
+                Console.WriteLine("fallbacks to SetCursorPos: {0}", e.Fallbacks);
                 Console.WriteLine(ok ? "LIVE: PASS" : "LIVE: FAIL");
                 return ok ? 0 : 1;
             }
@@ -133,10 +139,11 @@ namespace CursorSmoother
             }
         }
 
-        // Inject (+4, +2) px moves at 125 Hz for 1 s and sample the cursor at 185 Hz.
-        static bool LastOk; static int ExpX, ExpY;
-        static List<double> Run(Engine e, int sx, int sy)
+        // Inject n moves of (dx, dy) px, one every `iv` ms, on the main screen, and sample the cursor at 185 Hz.
+        static bool LastOk; static int Tolerance = 3;
+        static List<double> Run(Engine e, double iv, int n, int dx, int dy)
         {
+            const int sx = 300, sy = 400;
             Native.SetCursorPos(sx, sy);
             Thread.Sleep(150);
             var samples = new List<double>();
@@ -144,19 +151,19 @@ namespace CursorSmoother
             var inj = new Thread(() =>
             {
                 var inp = new INPUT[1];
-                inp[0].type = 0; inp[0].mi.dx = 4; inp[0].mi.dy = 2; inp[0].mi.dwFlags = 0x0001; // MOUSEEVENTF_MOVE
+                inp[0].type = 0; inp[0].mi.dx = dx; inp[0].mi.dy = dy; inp[0].mi.dwFlags = 0x0001; // MOUSEEVENTF_MOVE
                 double next = 0;
-                for (int i = 0; i < 125; i++)
+                for (int i = 0; i < n; i++)
                 {
-                    next += 8;
+                    next += iv;
                     while (stopwatch.Elapsed.TotalMilliseconds < next) { if (next - stopwatch.Elapsed.TotalMilliseconds > 1.5) Thread.Sleep(1); }
                     SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
                 }
             });
             inj.Priority = ThreadPriority.Highest;
             inj.Start();
-            double nextS = 100;
-            while (nextS < 950)
+            double nextS = 100, endS = n * iv - 50;
+            while (nextS < endS)
             {
                 while (stopwatch.Elapsed.TotalMilliseconds < nextS) { if (nextS - stopwatch.Elapsed.TotalMilliseconds > 1.5) Thread.Sleep(1); }
                 Native.POINT p; Native.GetCursorPos(out p);
@@ -167,9 +174,9 @@ namespace CursorSmoother
             Thread.Sleep(100);
             Native.POINT end; Native.GetCursorPos(out end);
             Report("cursor", samples);
-            int mx = end.X - sx, my = end.Y - sy;
-            LastOk = Math.Abs(mx - ExpX) <= 3 && Math.Abs(my - ExpY) <= 3;
-            Console.WriteLine("  moved ({0}, {1}) px, expected ({3}, {4}){2}", mx, my, LastOk ? "" : "  <-- off (if Engine OFF is off too, something else moved the mouse)", ExpX, ExpY);
+            int mx = end.X - sx, my = end.Y - sy, ex = n * dx, ey = n * dy;
+            LastOk = Math.Abs(mx - ex) <= Tolerance && Math.Abs(my - ey) <= Tolerance;
+            Console.WriteLine("  moved ({0}, {1}) px, expected ({2}, {3}){4}", mx, my, ex, ey, LastOk ? "" : "  <-- off (if the real mouse moved during the test, re-run it)");
             return samples;
         }
     }

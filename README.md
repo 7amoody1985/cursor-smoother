@@ -15,18 +15,32 @@ There's no driver to install. It's a small tray app, and exiting it puts everyth
 - Windows 10 or 11. Everything else is built in: .NET Framework 4.x, PowerShell 5.1 and the C# compiler that ships with Windows.
 - For smoothing to kick in: **"Enhance pointer precision" off** and **pointer speed at the middle notch** (Settings > Bluetooth & devices > Mouse). With other settings Windows moves the cursor in fractions of a pixel, so Cursor Smoother steps aside rather than make movement worse.
 
-## Run it
-1. Download or clone this repo.
-2. If you downloaded a ZIP, unblock the files first, or PowerShell will refuse to run the script. In PowerShell, inside the folder:
+## Download
+Get the latest version from the **[Releases page](https://github.com/7amoody1985/cursor-smoother/releases/latest)**. It has two options.
+
+**Option A: `CursorSmoother.exe` (easiest)**
+- Download it and double-click. A tray icon appears.
+- The .exe isn't code-signed, so Windows SmartScreen will warn you. Click "More info", then "Run anyway".
+- If **Smart App Control** is on, Windows blocks unsigned .exe files outright. Use option B instead.
+
+**Option B: script version (works with Smart App Control)**
+1. Download `cursor-smoother-<version>.zip` from the release, or clone this repo, and extract it.
+2. Unblock the files, or PowerShell will refuse to run the script. In PowerShell, inside the folder:
    ```powershell
    Get-ChildItem -Recurse | Unblock-File
    ```
 3. Double-click **`Start Cursor Smoother.cmd`**. A tray icon appears after about a second.
 
-The launcher compiles the C# source in memory each time it starts, so there's no .exe for Smart App Control or antivirus to block. If you prefer an .exe, run `build.cmd` to produce `out\CursorSmoother.exe`. Windows may block unsigned .exe files when Smart App Control is on.
+   This launcher compiles the C# source in memory each time it starts, so there's no .exe to block. It's the version that was tested on the MX Master 4.
+
+To build the .exe yourself, run `build.cmd`. It produces `out\CursorSmoother.exe`.
+
+## Polling rates
+- **About 60–250 Hz** (most wireless office mice, Bluetooth, 125 Hz MX Master, 250 Hz mice): smoothed. It measures the time between reports as you go and adapts. Tested with simulated 90, 125 and 250 Hz input, and on a real 125 Hz MX Master 4.
+- **500 Hz and up** (gaming mice): these already update at least once per frame on a 240 Hz-or-slower screen, so smoothing isn't needed and only adds a little lag. The tray tooltip shows the detected rate and says "not needed". Turn Cursor Smoother off for those mice.
 
 ## Use it
-- A tray icon shows the state: green means on, grey means off, orange means paused because a fullscreen app is in front.
+- A tray icon shows the state: green means on, grey means off, orange means paused because a fullscreen app is in front. Hover over it to see the detected mouse rate.
 - Right-click the icon for options. Double-click it, or press **Ctrl+Alt+Shift+M**, to turn smoothing on or off. If another app already uses that hotkey, the menu and the startup message say so.
 - **Pause in fullscreen apps** is on by default, so games are left alone. If the icon turns orange on a normal window (a maximized window can count as fullscreen, for example with an auto-hide taskbar), untick that option.
 - **Start with Windows** adds a startup entry that points at the folder you ran it from. If you move the folder, turn it off and on again.
@@ -42,8 +56,8 @@ It smooths only on monitors with the same display scaling as your main monitor. 
 
 ## Tests
 `src/Tests.cs` has two tests:
-- **Offline:** checks the smoothing math with simulated 125 Hz input.
-- **`--live`:** drives the real cursor on the main screen for a few seconds. Keep your hands off the mouse while it runs.
+- **Offline:** checks the smoothing math with simulated 90, 125 and 250 Hz input.
+- **`--live`:** drives the real cursor on the main screen with simulated 125 and 250 Hz input for a few seconds. Keep your hands off the mouse while it runs, and close any other running copy of Cursor Smoother first.
 
 ```powershell
 powershell -NoProfile -STA -ExecutionPolicy RemoteSigned -File .\run-tests.ps1
@@ -60,6 +74,7 @@ Sample results with a simulated 125 Hz mouse, sampling the cursor 185 times a se
 
 ## Known limits
 - Windows running as administrator: if Windows blocks the smoothed moves over such a window, the app falls back to placing the cursor directly. Not well tested.
+- High polling rate mice (500 Hz and up) aren't switched off automatically. Turn the app off for them (see [Polling rates](#polling-rates)).
 - Games that read raw mouse input aren't affected by the smoothing. Games that use the Windows cursor are, which is why it pauses in fullscreen apps by default.
 
 ## Files
