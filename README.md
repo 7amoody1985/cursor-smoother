@@ -9,6 +9,8 @@ Many wireless mice report their position only about 125 times a second (once eve
 
 There's no driver to install. It's a small tray app, and exiting it puts everything back to normal.
 
+**Tested on a Logitech MX Master 4** with a 185 Hz monitor, running alongside Logi Options+ (gestures and button shortcuts keep working).
+
 ## Requirements
 - Windows 10 or 11. Everything else is built in: .NET Framework 4.x, PowerShell 5.1 and the C# compiler that ships with Windows.
 - For smoothing to kick in: **"Enhance pointer precision" off** and **pointer speed at the middle notch** (Settings > Bluetooth & devices > Mouse). With other settings Windows moves the cursor in fractions of a pixel, so Cursor Smoother steps aside rather than make movement worse.
