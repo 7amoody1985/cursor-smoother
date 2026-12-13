@@ -1,4 +1,4 @@
-// Cursor Smoother - tray app.
+﻿// Cursor Smoother - tray app.
 // Using lines sit inside the namespace so this file can be appended to Core.cs and compiled as one (PowerShell launcher).
 namespace CursorSmoother
 {
@@ -50,7 +50,7 @@ namespace CursorSmoother
         readonly HotkeyWindow hotkey;
         readonly System.Windows.Forms.Timer fsTimer = new System.Windows.Forms.Timer();
         readonly Icon iconOn, iconOff, iconPaused;
-        MenuItem miEnabled, miSmooth, miLowLag, miFullscreen, miStartup, miHotkey;
+        MenuItem miEnabled, miSmooth, miLowLag, miSync, miFullscreen, miStartup, miHotkey;
         bool pauseInFullscreen = true;
 
         public TrayContext(int durationSec)
@@ -62,14 +62,15 @@ namespace CursorSmoother
             LoadSettings();
 
             miEnabled = new MenuItem("Smoothing on", (s, e) => SetEnabled(!engine.Enabled));
-            miSmooth = new MenuItem("Smoothest  (~9 ms added)", (s, e) => SetLowLag(false)) { RadioCheck = true };
-            miLowLag = new MenuItem("Lower lag  (~4 ms added)", (s, e) => SetLowLag(true)) { RadioCheck = true };
+            miSmooth = new MenuItem("Smoothest  (~10 ms added)", (s, e) => SetLowLag(false)) { RadioCheck = true };
+            miLowLag = new MenuItem("Lower lag  (~5 ms added)", (s, e) => SetLowLag(true)) { RadioCheck = true };
+            miSync = new MenuItem("Sync to screen refresh  (most even, ~1.5 ms more)", (s, e) => { engine.DisableVsync = !engine.DisableVsync; SaveSettings(); Refresh(); });
             miFullscreen = new MenuItem("Pause when a fullscreen app is in front", (s, e) => { pauseInFullscreen = !pauseInFullscreen; SaveSettings(); Refresh(); });
             miStartup = new MenuItem("Start with Windows", (s, e) => ToggleStartup());
             var menu = new ContextMenu(new[] {
                 miEnabled,
                 new MenuItem("-"),
-                miSmooth, miLowLag,
+                miSmooth, miLowLag, miSync,
                 new MenuItem("-"),
                 miFullscreen, miStartup,
                 new MenuItem("-"),
@@ -138,6 +139,7 @@ namespace CursorSmoother
             miSmooth.Checked = !engine.LowLag;
             miLowLag.Checked = engine.LowLag;
             miFullscreen.Checked = pauseInFullscreen;
+            miSync.Checked = !engine.DisableVsync;
             miStartup.Checked = IsStartupEnabled();
             string state;
             if (!engine.Enabled) { tray.Icon = iconOff; state = "off"; }
@@ -164,6 +166,7 @@ namespace CursorSmoother
                 if (k == null) return;
                 engine.Enabled = (int)k.GetValue("Enabled", 1) != 0;
                 engine.LowLag = (int)k.GetValue("LowLag", 0) != 0;
+                engine.DisableVsync = (int)k.GetValue("SyncToRefresh", 1) == 0;
                 pauseInFullscreen = (int)k.GetValue("PauseInFullscreen", 1) != 0;
             }
         }
@@ -174,6 +177,7 @@ namespace CursorSmoother
             {
                 k.SetValue("Enabled", engine.Enabled ? 1 : 0, RegistryValueKind.DWord);
                 k.SetValue("LowLag", engine.LowLag ? 1 : 0, RegistryValueKind.DWord);
+                k.SetValue("SyncToRefresh", engine.DisableVsync ? 0 : 1, RegistryValueKind.DWord);
                 k.SetValue("PauseInFullscreen", pauseInFullscreen ? 1 : 0, RegistryValueKind.DWord);
             }
         }

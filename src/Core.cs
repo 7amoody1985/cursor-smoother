@@ -124,6 +124,9 @@ namespace CursorSmoother
         public volatile int Injected = 0;      // diagnostics / tests
         public volatile int PassedThrough = 0; // moves left to Windows (fractional movement there)
         public volatile int BlockedByOthers = 0; // moves another program's hook kept for itself
+        public long AcceptedX, AcceptedY;        // sum of the mouse movement it took over (tests)
+        public IntPtr TestTag = IntPtr.Zero;     // tests: moves without this tag are the real mouse
+        public volatile int ForeignMoves = 0;
 
         // Measured mouse report rate, for display only (hook thread, under `gate`). It doesn't change behaviour.
         double lastMoveTime = -1;
@@ -194,6 +197,11 @@ namespace CursorSmoother
             renderThread.Priority = ThreadPriority.Highest;
             renderThread.Name = "CursorSmoother render";
             renderThread.Start();
+            vsyncThread = new Thread(VsyncRun);
+            vsyncThread.IsBackground = true;
+            vsyncThread.Priority = ThreadPriority.Highest;
+            vsyncThread.Name = "CursorSmoother vblank";
+            vsyncThread.Start();
         }
 
         public void Stop()
@@ -201,6 +209,9 @@ namespace CursorSmoother
             if (hookThread == null) return;
             stopping = true;
             if (renderThread != null && !renderThread.Join(2000)) { try { renderThread.Abort(); } catch { } }
+            // The vblank thread may sit in a driver wait for up to a frame; it's a background thread, so don't block on it.
+            if (vsyncThread != null) vsyncThread.Join(200);
+            vsyncThread = null;
             Native.PostThreadMessage(hookThreadId, Native.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
             if (!hookThread.Join(2000)) { try { hookThread.Abort(); } catch { } }
             hookThread = renderThread = null;
@@ -318,6 +329,7 @@ namespace CursorSmoother
                             Native.GetCursorPos(out cur);
                             int dx = px - cur.X, dy = py - cur.Y;
                             if (wParam.ToInt32() == Native.WM_MOUSEMOVE && (dx != 0 || dy != 0)) MeasureRate(Now);
+                            if (TestTag != IntPtr.Zero && extra != TestTag && wParam.ToInt32() == Native.WM_MOUSEMOVE) ForeignMoves++;
                             if ((dx != 0 || dy != 0) && FractionalAt(cur))
                             {
                                 // Windows moves the cursor in fractions of a pixel here (acceleration, pointer speed
@@ -352,6 +364,7 @@ namespace CursorSmoother
                         }
                         lock (gate)
                         {
+                            AcceptedX += smoothDx; AcceptedY += smoothDy;
                             tgtX += smoothDx; tgtY += smoothDy;
                             ClampTarget();
                             ip.Add(Now, tgtX, tgtY);
@@ -398,30 +411,169 @@ namespace CursorSmoother
 
         // ---------------- render thread ----------------
 
+        // Refresh-synced mode: the cursor is placed once per screen refresh, LatchMarginMs before the refresh,
+        // at the position for the moment that frame is shown. Frames are evenly spaced, so the steps are too.
+        // If refreshes stop arriving (display off, remote desktop, driver doesn't support it), it falls back
+        // to the 1000 Hz timer.
+        const double LatchMarginMs = 2.0;
+        public volatile bool DisableVsync = false; // tests / troubleshooting
+        volatile bool vsyncActive;
+        public bool VsyncActive { get { return vsyncActive; } }
+
         void RenderRun()
         {
             Native.timeBeginPeriod(1);
             IntPtr timer = Native.CreateWaitableTimerExW(IntPtr.Zero, null, Native.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, Native.TIMER_ALL_ACCESS);
             if (timer == IntPtr.Zero) timer = Native.CreateWaitableTimerExW(IntPtr.Zero, null, 0, Native.TIMER_ALL_ACCESS);
+            IntPtr oneShot = Native.CreateWaitableTimerExW(IntPtr.Zero, null, Native.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, Native.TIMER_ALL_ACCESS);
+            if (oneShot == IntPtr.Zero) oneShot = Native.CreateWaitableTimerExW(IntPtr.Zero, null, 0, Native.TIMER_ALL_ACCESS);
             long due = -10000; // 1 ms
             Native.SetWaitableTimer(timer, ref due, 1, IntPtr.Zero, IntPtr.Zero, false);
             try
             {
                 while (!stopping)
                 {
-                    Native.WaitForSingleObject(timer, 100);
-                    if (hooked) { try { Tick(); } catch { } }
+                    if (!hooked) { vsyncActive = false; Native.WaitForSingleObject(timer, 100); continue; }
+
+                    bool useVsync = !DisableVsync;
+                    bool gotVblank = useVsync && vblankEvent.WaitOne(vsyncActive ? 25 : 0);
+                    if (gotVblank)
+                    {
+                        vsyncActive = true;
+                        double period = vperiod;
+                        double show = lastVblank + period;          // when the next frame is shown
+                        double wait = show - LatchMarginMs - Now;   // wake a little before it
+                        if (wait > 0.2 && wait < 50)
+                        {
+                            long d = -(long)(wait * 10000);
+                            Native.SetWaitableTimer(oneShot, ref d, 0, IntPtr.Zero, IntPtr.Zero, false);
+                            Native.WaitForSingleObject(oneShot, (uint)wait + 5);
+                        }
+                        // If the cursor is briefly in flux (our previous move still settling), retry within this
+                        // frame rather than skip it, which would show as a stutter.
+                        while (hooked)
+                        {
+                            bool retry = false;
+                            try { retry = Tick(show, LatchMarginMs); } catch { }
+                            if (!retry || Now > show - 0.3 || stopping) break;
+                            Thread.Sleep(0); Thread.SpinWait(2000);
+                        }
+                    }
+                    else
+                    {
+                        // No refresh signal (yet): plain 1000 Hz timer.
+                        if (vsyncActive) vsyncActive = false; // turned off, or refreshes stopped
+                        Native.WaitForSingleObject(timer, 100);
+                        if (hooked) { try { Tick(Now, 0); } catch { } }
+                    }
                 }
             }
             finally
             {
                 Native.CancelWaitableTimer(timer);
                 Native.CloseHandle(timer);
+                Native.CancelWaitableTimer(oneShot);
+                Native.CloseHandle(oneShot);
                 Native.timeEndPeriod(1);
             }
         }
 
-        void Tick()
+        // ---------------- refresh (vblank) watcher thread ----------------
+
+        readonly AutoResetEvent vblankEvent = new AutoResetEvent(false);
+        Thread vsyncThread;
+        volatile float vperiodF = 1000f / 60f;
+        double vperiod { get { return vperiodF; } }
+        double lastVblankD;
+        double lastVblank { get { return Interlocked.CompareExchange(ref lastVblankD, 0, 0); } }
+
+        public double RefreshHz { get { return vsyncActive ? 1000.0 / vperiod : 0; } }
+
+        void VsyncRun()
+        {
+            IntPtr openMon = IntPtr.Zero;
+            uint hAdapter = 0, source = 0;
+            double prev = -1;
+            int samples = 0;
+            var mix = new Native.MONITORINFOEX();
+            try
+            {
+                while (!stopping)
+                {
+                    if (!hooked || DisableVsync)
+                    {
+                        if (openMon != IntPtr.Zero) { CloseAdapter(hAdapter); openMon = IntPtr.Zero; }
+                        Thread.Sleep(50);
+                        continue;
+                    }
+                    // Follow the monitor the cursor is on.
+                    Native.POINT c;
+                    Native.GetCursorPos(out c);
+                    IntPtr mon = Native.MonitorFromPoint(c, Native.MONITOR_DEFAULTTONEAREST);
+                    if (mon != openMon)
+                    {
+                        if (openMon != IntPtr.Zero) { CloseAdapter(hAdapter); openMon = IntPtr.Zero; }
+                        mix.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFOEX));
+                        if (!Native.GetMonitorInfoEx(mon, ref mix) || !OpenAdapter(mix.szDevice, out hAdapter, out source))
+                        {
+                            Thread.Sleep(500);
+                            continue;
+                        }
+                        openMon = mon; prev = -1; samples = 0;
+                    }
+                    var w = new Native.D3DKMT_WAITFORVERTICALBLANKEVENT();
+                    w.hAdapter = hAdapter; w.hDevice = 0; w.VidPnSourceId = source;
+                    if (Native.D3DKMTWaitForVerticalBlankEvent(ref w) != 0)
+                    {
+                        CloseAdapter(hAdapter); openMon = IntPtr.Zero;
+                        Thread.Sleep(100);
+                        continue;
+                    }
+                    double t = Now;
+                    if (prev >= 0)
+                    {
+                        double d = t - prev;
+                        if (samples == 0 && d > 1.5 && d < 50) { vperiodF = (float)d; samples = 1; }
+                        else if (d > 1.5 && d < vperiod * 1.5) { vperiodF = (float)(vperiod * 0.9 + d * 0.1); samples++; }
+                    }
+                    prev = t;
+                    if (samples > 0)
+                    {
+                        Interlocked.Exchange(ref lastVblankD, t);
+                        vblankEvent.Set();
+                    }
+                }
+            }
+            catch { }
+            finally { if (openMon != IntPtr.Zero) CloseAdapter(hAdapter); }
+        }
+
+        public static bool OpenAdapter(string device, out uint hAdapter, out uint source)
+        {
+            hAdapter = 0; source = 0;
+            IntPtr dc = Native.CreateDC(null, device, null, IntPtr.Zero);
+            if (dc == IntPtr.Zero) return false;
+            try
+            {
+                var o = new Native.D3DKMT_OPENADAPTERFROMHDC();
+                o.hDc = dc;
+                if (Native.D3DKMTOpenAdapterFromHdc(ref o) != 0) return false;
+                hAdapter = o.hAdapter; source = o.VidPnSourceId;
+                return true;
+            }
+            catch { return false; }
+            finally { Native.DeleteDC(dc); }
+        }
+
+        public static void CloseAdapter(uint hAdapter)
+        {
+            try { var c = new Native.D3DKMT_CLOSEADAPTER(); c.hAdapter = hAdapter; Native.D3DKMTCloseAdapter(ref c); } catch { }
+        }
+
+        // evalTime: the moment the result will be on screen; extraDelay: added so that, with evalTime in the
+        // near future, the position comes from mouse reports that have already arrived.
+        // Returns true if it couldn't place the cursor yet because the position is briefly in flux.
+        bool Tick(double evalTime, double extraDelay)
         {
             double now = Now;
             int nx, ny;
@@ -432,7 +584,7 @@ namespace CursorSmoother
             {
                 if (pending > 0)
                 {
-                    if (now - pendingSince < 25) return; // our moves normally come back through the hook within ~1 ms
+                    if (now - pendingSince < 25) return true; // our moves normally come back through the hook within ~1 ms
                     Native.GetCursorPos(out cur);
                     if (cur.X != sentX || cur.Y != sentY)
                     {
@@ -450,8 +602,8 @@ namespace CursorSmoother
                     if (cur.X != ritX || cur.Y != ritY)
                     {
                         if (mismatchSince < 0) mismatchSince = now;
-                        else if (now - mismatchSince > 4) { Resync(cur); mismatchSince = -1; }
-                        return;
+                        else if (now - mismatchSince > 4) { Resync(cur); mismatchSince = -1; return false; }
+                        return true;
                     }
                     mismatchSince = -1;
                 }
@@ -460,9 +612,9 @@ namespace CursorSmoother
                 bool low = LowLag;
                 double delay = low ? I * 0.5 : I * 1.15 + 0.5;
                 double ox, oy;
-                if (!ip.Eval(now, delay, low, out ox, out oy)) return;
+                if (!ip.Eval(evalTime, delay + extraDelay, low, out ox, out oy)) return false;
                 nx = (int)Math.Round(ox); ny = (int)Math.Round(oy);
-                if (nx == ritX && ny == ritY) { sentX = nx; sentY = ny; return; } // already there
+                if (nx == ritX && ny == ritY) { sentX = nx; sentY = ny; return false; } // already there
 
                 inject = now >= injectBlockedUntil;
                 sentX = nx; sentY = ny;
@@ -471,7 +623,7 @@ namespace CursorSmoother
 
             if (inject)
             {
-                if (SendAbsolute(now, nx, ny)) return;
+                if (SendAbsolute(now, nx, ny)) return false;
                 lock (gate) { if (pending > 0) pending--; injectBlockedUntil = now + 2000; Fallbacks++; }
             }
 
@@ -488,6 +640,7 @@ namespace CursorSmoother
                 failCount = 0;
                 cooldownUntil = now + 2000;
             }
+            return false;
         }
 
         bool SendAbsolute(double now, int x, int y)
@@ -550,6 +703,23 @@ namespace CursorSmoother
         [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
         [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
         [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr hMon, ref MONITORINFO mi);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct MONITORINFOEX
+        {
+            public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
+        }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetMonitorInfoW")] public static extern bool GetMonitorInfoEx(IntPtr hMon, ref MONITORINFOEX mi);
+        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr CreateDC(string driver, string device, string output, IntPtr initData);
+        [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr dc);
+
+        [StructLayout(LayoutKind.Sequential)] public struct D3DKMT_OPENADAPTERFROMHDC { public IntPtr hDc; public uint hAdapter; public uint LuidLow; public int LuidHigh; public uint VidPnSourceId; }
+        [StructLayout(LayoutKind.Sequential)] public struct D3DKMT_WAITFORVERTICALBLANKEVENT { public uint hAdapter; public uint hDevice; public uint VidPnSourceId; }
+        [StructLayout(LayoutKind.Sequential)] public struct D3DKMT_CLOSEADAPTER { public uint hAdapter; }
+        [DllImport("gdi32.dll")] public static extern int D3DKMTOpenAdapterFromHdc(ref D3DKMT_OPENADAPTERFROMHDC p);
+        [DllImport("gdi32.dll")] public static extern int D3DKMTWaitForVerticalBlankEvent(ref D3DKMT_WAITFORVERTICALBLANKEVENT p);
+        [DllImport("gdi32.dll")] public static extern int D3DKMTCloseAdapter(ref D3DKMT_CLOSEADAPTER p);
         [DllImport("user32.dll")] public static extern bool PeekMessage(out MSG m, IntPtr hwnd, uint min, uint max, uint remove);
         [DllImport("user32.dll")] public static extern bool TranslateMessage(ref MSG m);
         [DllImport("user32.dll")] public static extern IntPtr DispatchMessage(ref MSG m);

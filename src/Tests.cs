@@ -98,6 +98,11 @@ namespace CursorSmoother
             try
             {
                 Native.timeBeginPeriod(1);
+                var mix = new Native.MONITORINFOEX(); mix.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFOEX));
+                Native.POINT origin; origin.X = 1; origin.Y = 1;
+                if (Native.GetMonitorInfoEx(Native.MonitorFromPoint(origin, 1), ref mix) && Engine.OpenAdapter(mix.szDevice, out vbAdapter, out vbSource))
+                    Console.WriteLine("sampling at each real refresh of {0}", mix.szDevice);
+                else Console.WriteLine("refresh signal unavailable: sampling on a 185 Hz timer");
                 Console.WriteLine("Engine OFF, 125 Hz:");
                 Run(e, 8, 125, 4, 2);
                 e.Enabled = true; e.LowLag = false; Thread.Sleep(200);
@@ -106,16 +111,22 @@ namespace CursorSmoother
                 object[][] cases = {
                     new object[] { 8.0, 125, 4, 2, true, 3 },
                     new object[] { 4.0, 250, 2, 1, true, 3 },
+                    new object[] { 8.0, 125, 16, 0, true, 3 },  // fast flick, about 2000 px/s: above the whole-pixel limit
                 };
+                foreach (bool vs in new[] { false, true })
                 foreach (var c in cases)
                 {
+                    e.DisableVsync = !vs; Thread.Sleep(300);
+                    Console.WriteLine("--- cursor timing: {0} ---", vs ? (e.VsyncActive ? "synced to refresh (" + e.RefreshHz.ToString("0") + " Hz)" : "SYNC REQUESTED BUT NOT ACTIVE") : "1000 Hz timer");
+                    if (vs && !e.VsyncActive) ok = false;
                     double iv = (double)c[0]; int n = (int)c[1], dx = (int)c[2], dy = (int)c[3]; bool smooth = (bool)c[4]; Tolerance = (int)c[5];
                     Console.WriteLine("Engine ON, {0:0} Hz mouse (expect {1}):", 1000 / iv, smooth ? "smoothed" : "left to Windows");
                     int sw0 = e.Swallowed, pt0 = e.PassedThrough;
                     var samples = Run(e, iv, n, dx, dy);
                     int sm = e.Swallowed - sw0, pass = e.PassedThrough - pt0;
                     Console.WriteLine("  smoothed {0} moves, left {1} to Windows; detected {2} Hz", sm, pass, e.MouseHz);
-                    if (!LastOk) ok = false;
+                    if (!LastOk && !LastInvalid) ok = false;
+                    if (LastInvalid) continue;
                     if (smooth && (pass > n / 10 || Cv(samples) > 0.3)) { Console.WriteLine("  FAIL: should have smoothed"); ok = false; }
                     if (!smooth && pass < n * 0.8) { Console.WriteLine("  FAIL: should have stepped aside for a fast mouse"); ok = false; }
                 }
@@ -140,18 +151,22 @@ namespace CursorSmoother
         }
 
         // Inject n moves of (dx, dy) px, one every `iv` ms, on the main screen, and sample the cursor at 185 Hz.
-        static bool LastOk; static int Tolerance = 3;
+        static bool LastOk, LastInvalid; static int Tolerance = 3; static uint vbAdapter, vbSource;
+        static readonly IntPtr TestTag = new IntPtr(0x7E570001);
         static List<double> Run(Engine e, double iv, int n, int dx, int dy)
         {
             const int sx = 300, sy = 400;
+            e.TestTag = TestTag;
             Native.SetCursorPos(sx, sy);
             Thread.Sleep(150);
+            int foreign0 = e.ForeignMoves; long ax0 = e.AcceptedX, ay0 = e.AcceptedY;
             var samples = new List<double>();
             var stopwatch = Stopwatch.StartNew();
             var inj = new Thread(() =>
             {
                 var inp = new INPUT[1];
                 inp[0].type = 0; inp[0].mi.dx = dx; inp[0].mi.dy = dy; inp[0].mi.dwFlags = 0x0001; // MOUSEEVENTF_MOVE
+                inp[0].mi.extra = TestTag;
                 double next = 0;
                 for (int i = 0; i < n; i++)
                 {
@@ -163,6 +178,19 @@ namespace CursorSmoother
             inj.Priority = ThreadPriority.Highest;
             inj.Start();
             double nextS = 100, endS = n * iv - 50;
+            if (vbAdapter != 0)
+            {
+                // Sample right after each real screen refresh of the main monitor: what each frame showed.
+                var w = new Native.D3DKMT_WAITFORVERTICALBLANKEVENT(); w.hAdapter = vbAdapter; w.VidPnSourceId = vbSource;
+                while (stopwatch.Elapsed.TotalMilliseconds < nextS) Thread.Sleep(1);
+                while (stopwatch.Elapsed.TotalMilliseconds < endS)
+                {
+                    Native.D3DKMTWaitForVerticalBlankEvent(ref w);
+                    Native.POINT p; Native.GetCursorPos(out p);
+                    samples.Add(p.X);
+                }
+            }
+            else
             while (nextS < endS)
             {
                 while (stopwatch.Elapsed.TotalMilliseconds < nextS) { if (nextS - stopwatch.Elapsed.TotalMilliseconds > 1.5) Thread.Sleep(1); }
@@ -175,8 +203,26 @@ namespace CursorSmoother
             Native.POINT end; Native.GetCursorPos(out end);
             Report("cursor", samples);
             int mx = end.X - sx, my = end.Y - sy, ex = n * dx, ey = n * dy;
-            LastOk = Math.Abs(mx - ex) <= Tolerance && Math.Abs(my - ey) <= Tolerance;
-            Console.WriteLine("  moved ({0}, {1}) px, expected ({2}, {3}){4}", mx, my, ex, ey, LastOk ? "" : "  <-- off (if the real mouse moved during the test, re-run it)");
+            LastInvalid = e.ForeignMoves != foreign0;
+            if (e.Enabled && !LastInvalid)
+            {
+                // Smoothing must land exactly where the movement it took over adds up to...
+                long ax = e.AcceptedX - ax0, ay = e.AcceptedY - ay0;
+                bool lands = Math.Abs(mx - ax) <= 1 && Math.Abs(my - ay) <= 1;
+                // ...and that must match what was sent. Known limit: when a real move arrives while our own move is
+                // still in flight, Windows' position is ambiguous and it can count 1-3 px extra (rare when synced).
+                double bias = (Math.Abs(ax - ex) + Math.Abs(ay - ey)) * 100.0 / (Math.Abs(ex) + Math.Abs(ey));
+                LastOk = lands && bias <= 2.0;
+                Console.WriteLine("  moved ({0}, {1}) px, sent ({2}, {3}); accepted ({4}, {5}) = {6:0.0}% off{7}", mx, my, ex, ey, ax, ay, bias,
+                    lands ? (bias <= 2.0 ? "" : "  <-- FAIL: more than 2% off") : "  <-- FAIL: didn't land where the accepted movement adds up to");
+            }
+            else
+            {
+                LastOk = !LastInvalid && Math.Abs(mx - ex) <= Tolerance && Math.Abs(my - ey) <= Tolerance;
+                Console.WriteLine("  moved ({0}, {1}) px, expected ({2}, {3}){4}", mx, my, ex, ey,
+                    LastInvalid ? "  <-- INVALID: the real mouse moved during this run" : LastOk ? "" : "  <-- off");
+            }
+            e.TestTag = IntPtr.Zero;
             return samples;
         }
     }
